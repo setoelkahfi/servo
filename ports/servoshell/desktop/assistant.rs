@@ -94,7 +94,7 @@ struct Stored {
 }
 
 fn settings_path() -> Option<PathBuf> {
-    crate::prefs::default_config_dir().map(|dir| dir.join(SETTINGS_FILE))
+    crate::prefs::default_config_directory().map(|dir| dir.join(SETTINGS_FILE))
 }
 
 impl Stored {

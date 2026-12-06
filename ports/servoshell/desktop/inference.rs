@@ -75,7 +75,7 @@ pub(crate) fn model_cache_dir() -> Option<PathBuf> {
         "Onde App Group {ONDE_APP_GROUP} is unavailable; falling back to a private model cache. \
          Models will not be shared with other Onde apps."
     );
-    crate::prefs::default_config_dir()
+    crate::prefs::default_config_directory()
 }
 
 /// Point onde's HuggingFace cache lookups at [`model_cache_dir`].
@@ -140,7 +140,7 @@ fn config_for(model_id: &str) -> Option<GgufModelConfig> {
 }
 
 fn selected_model_path() -> Option<PathBuf> {
-    crate::prefs::default_config_dir().map(|directory| directory.join(SELECTED_MODEL_FILE))
+    crate::prefs::default_config_directory().map(|directory| directory.join(SELECTED_MODEL_FILE))
 }
 
 /// A single line of the visible conversation.

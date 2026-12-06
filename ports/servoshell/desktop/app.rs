@@ -130,7 +130,7 @@ impl App {
         let running_state = Rc::new(RunningAppState::new(
             servo,
             self.servoshell_preferences.clone(),
-            self.opts.config_dir.clone(),
+            self.servoshell_preferences.config_directory.clone(),
             self.waker.clone(),
             user_content_manager,
             self.preferences.clone(),
@@ -266,7 +266,7 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if !self.preferences.network_http_disk_cache.is_empty() &&
+        if self.preferences.network_http_disk_cache_enabled &&
             let AppState::Teardown(state) = &self.state
         {
             state.servo.network_manager().store_http_cache_to_disk();

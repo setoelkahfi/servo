@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 use crate::desktop::inference::{Inference, Status};
-use crate::prefs::{SMB_DAILY_WEB_PREFS, default_config_dir};
+use crate::prefs::{SMB_DAILY_WEB_PREFS, default_config_directory};
 
 /// Width of the label column, wide enough for the longest label below without
 /// letting a long value push the columns apart.
@@ -66,7 +66,7 @@ impl Default for StoredSettings {
 
 impl StoredSettings {
     fn path() -> Option<PathBuf> {
-        Some(default_config_dir()?.join(SETTINGS_FILE_NAME))
+        Some(default_config_directory()?.join(SETTINGS_FILE_NAME))
     }
 
     /// Read the settings file, falling back to the defaults for anything that
@@ -230,7 +230,7 @@ impl Settings {
         // marketing version lives in Info.plist and is not visible from here.
         let engine_version = env!("CARGO_PKG_VERSION");
         let user_agent = servo::prefs::get().user_agent.clone();
-        let profile_directory = default_config_dir()
+        let profile_directory = default_config_directory()
             .map(|path| abbreviate_home(&path.display().to_string()))
             .unwrap_or_else(|| "Unavailable".to_owned());
 

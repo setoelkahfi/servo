@@ -34,6 +34,7 @@ use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::codegen::GenericBindings::DocumentTypeBinding::DocumentTypeMethods;
 use script_bindings::codegen::GenericBindings::ElementBinding::ElementMethods;
 use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
+use script_bindings::codegen::GenericBindings::HTMLButtonElementBinding::HTMLButtonElementMethods;
 use script_bindings::codegen::GenericBindings::ProcessingInstructionBinding::ProcessingInstructionMethods;
 use script_bindings::codegen::InheritTypes::{DocumentFragmentTypeId, TextTypeId};
 use script_bindings::domstring::TracedDOMString;
@@ -97,11 +98,14 @@ use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::event::{Event, EventBubbles, EventCancelable, EventFlags};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::html::htmlbuttonelement::{ButtonType, CommandState, HTMLButtonElement};
 use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmlformelement::FormControl;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::html::htmlstyleelement::HTMLStyleElement;
+use crate::dom::htmlelement::PopoverState;
 use crate::dom::iterators::{
     ShadowIncluding, UnrootedAncestorIterator, UnrootedFollowingFlatTreeNodesTraversal,
     UnrootedFollowingNodeIterator, UnrootedPrecedingNodeIterator,
@@ -1689,13 +1693,12 @@ impl Node {
     ) -> Fallible<Option<DomRoot<Element>>> {
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
-        let document_url = self.owner_document().url().get_arc();
+        let document = self.owner_document();
+        let document_url = document.url().get_arc();
 
         // If there are any duplicate ids, their targets may need to be updated in the id map before
         // layout runs, so that the map can gather their elements in DOM order.
-        self.owner_document()
-            .id_map()
-            .resolve_all(no_gc, self.owner_doc().upcast());
+        document.id_map().resolve_all(no_gc, document.upcast());
 
         // SAFETY: traced_node is unrooted, but we have a reference to "self" so it won't be freed.
         let traced_node = Dom::from_ref(self);
@@ -1719,13 +1722,12 @@ impl Node {
     ) -> Fallible<DomRoot<NodeList>> {
         // > The querySelectorAll(selectors) method steps are to return the static result of running scope-match
         // > a selectors string selectors against this.
-        let document_url = self.owner_document().url().get_arc();
+        let document = self.owner_document();
+        let document_url = document.url().get_arc();
 
         // If there are any duplicate ids, their targets may need to be updated in the id map before
         // layout runs, so that the map can gather their elements in DOM order.
-        self.owner_document()
-            .id_map()
-            .resolve_all(cx.no_gc(), self.owner_doc().upcast());
+        document.id_map().resolve_all(cx.no_gc(), document.upcast());
 
         let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
         let matching_elements = with_layout_state(|| {
@@ -1740,7 +1742,7 @@ impl Node {
 
         // NodeList::new_simple_list immediately collects the iterator, so we're not leaking LayoutDom
         // elements here.
-        Ok(NodeList::new_simple_list(cx, &self.owner_window(), iter))
+        Ok(NodeList::new_simple_list(cx, document.window(), iter))
     }
 
     pub(crate) fn ancestors(&self) -> impl Iterator<Item = DomRoot<Node>> + use<> {
@@ -1928,7 +1930,7 @@ impl Node {
     #[cfg(feature = "devtools")]
     pub(crate) fn summarize(&self, cx: &mut JSContext) -> devtools_traits::NodeInfo {
         use crate::conversions::Convert;
-        use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+        use crate::dom::bindings::codegen::Bindings::CSSStylePropertiesBinding::CSSStylePropertiesMethods;
         let USVString(base_uri) = self.BaseURI();
         let node_type = self.NodeType();
         let pipeline = self.owner_window().pipeline_id();
@@ -1959,7 +1961,7 @@ impl Node {
         let element = self.downcast::<Element>();
         let display = element
             .map(|elem| window.GetComputedStyle(cx, elem, None))
-            .map(|style| style.Display().into());
+            .map(|style| style.Display(cx.no_gc()).into());
 
         // It is not entirely clear when this should be set to false.
         // Firefox considers nodes with "display: contents" to be displayed.
@@ -2350,6 +2352,151 @@ impl Node {
     pub(crate) fn is_inert(&self, cx: &mut JSContext) -> bool {
         self.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
         self.is_inert_without_reflow()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#nearest-inclusive-open-popover>
+    pub(crate) fn nearest_inclusive_open_popover(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<HTMLElement>> {
+        // Step 1. Let currentNode be node.
+        // Step 2. While currentNode is not null:
+        // Step 2.2. Set currentNode to currentNode's parent in the flat tree.
+        // Step 3. Return null.
+        self.inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
+            .find_map(|current_node| {
+                // Step 2.1. If currentNode's opened in popover mode is "auto" or "hint", and currentNode's popover visibility state is showing, then return currentNode.
+                current_node
+                    .downcast::<HTMLElement>()
+                    .filter(|html_element| {
+                        (matches!(
+                            html_element.opened_in_popover_mode(),
+                            Some(PopoverState::Auto | PopoverState::Hint)
+                        ) && html_element
+                            .upcast::<Element>()
+                            .popover_visibility_state_showing())
+                    })
+                    .map(DomRoot::from_ref)
+            })
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#topmost-clicked-popover>
+    pub(crate) fn topmost_clicked_popover(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<HTMLElement>> {
+        // Step 1. Let clickedPopover be the result of running nearest inclusive open popover given node.
+        let clicked_popover = self.nearest_inclusive_open_popover(cx);
+
+        // Step 2. Let targetPopover be the result of running nearest inclusive target popover given node.
+        let target_popover = self.nearest_inclusive_target_popover(cx);
+
+        // The spec does not handle the case where one of the popovers is null, so in that case we
+        // return the other one or none.
+        let Some(clicked_popover) = clicked_popover else {
+            return target_popover;
+        };
+        let Some(target_popover) = target_popover else {
+            return Some(clicked_popover);
+        };
+
+        // Step 3. If the result of getting the popover stack position given clickedPopover is
+        // greater than the result of getting the popover stack position given targetPopover, then
+        // return clickedPopover.
+        if clicked_popover.popover_stack_position(cx) > target_popover.popover_stack_position(cx) {
+            return Some(clicked_popover);
+        }
+
+        // Step 4. Return targetPopover.
+        Some(target_popover)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#nearest-inclusive-target-popover>
+    pub(crate) fn nearest_inclusive_target_popover(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<HTMLElement>> {
+        // Step 1. Let currentNode be node.
+        // Step 2. While currentNode is not null:
+        // Step 2.3. Set currentNode to currentNode's parent in the flat tree.
+        let ancestors: Vec<DomRoot<Node>> = self
+            .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
+            .map(|node| DomRoot::from_ref(&**node))
+            .collect();
+        ancestors.into_iter().find_map(|current_node| {
+            // Step 2.1. Let targetPopover be currentNode's target popover.
+            // Step 2.2. If targetPopover is not null and targetPopover's popover attribute is in
+            // the Auto state or the Hint state, and targetPopover's popover visibility state is
+            // showing, then return targetPopover.
+            current_node.target_popover(cx).filter(|target_popover| {
+                matches!(
+                    target_popover.opened_in_popover_mode(),
+                    Some(PopoverState::Auto | PopoverState::Hint)
+                ) && target_popover
+                    .upcast::<Element>()
+                    .popover_visibility_state_showing()
+            })
+        })
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#target-popover>
+    fn target_popover(&self, cx: &mut JSContext) -> Option<DomRoot<HTMLElement>> {
+        // Step 1. If node is not a button element, then return node's popover target element.
+        let Some(button) = self.downcast::<HTMLButtonElement>() else {
+            return self
+                .downcast::<HTMLElement>()
+                .and_then(|element| element.popover_target_element(cx));
+        };
+
+        // Step 2. If node is disabled, then return null.
+        if button
+            .upcast::<HTMLElement>()
+            .is_form_element_disabled(cx.no_gc())
+        {
+            return None;
+        }
+
+        // Step 3. Let target be the result of running node's get the commandfor-associated element.
+        let target = button.GetCommandForElement(cx);
+
+        // Step 4. If target is null, then return node's popover target element.
+        let Some(target) = target else {
+            return button.upcast::<HTMLElement>().popover_target_element(cx);
+        };
+
+        // Step 5. If node has a form owner:
+        if button.form_owner_unrooted(cx.no_gc()).is_some() {
+            // Step 5.1. If element is a submit button, then return null.
+            if button.is_submit_button() {
+                return None;
+            }
+
+            // Step 5.2. If element's type attribute is in the Reset Button state, then return null.
+            // Step 5.3. If element's type attribute is in the Auto state, then return null.
+            if matches!(button.button_type(), ButtonType::Reset | ButtonType::Auto) {
+                return None;
+            }
+        }
+
+        // Step 6. Let command be node's command attribute.
+        let command = button.command_state();
+
+        // Step 7. If command is not in the Toggle Popover, Hide Popover, or Show Popover states, then return null.
+        if !matches!(
+            command,
+            CommandState::TogglePopover | CommandState::HidePopover | CommandState::ShowPopover
+        ) {
+            return None;
+        }
+
+        // Step 8. If target's popover attribute is in the No Popover state, then return null.
+        let target = DomRoot::downcast::<HTMLElement>(target)?;
+        if target.popover_state() == PopoverState::NoPopover {
+            return None;
+        }
+
+        // Step 9. Return target.
+        Some(target)
     }
 }
 
@@ -3765,6 +3912,29 @@ impl Node {
             Ordering::Less
         }
     }
+
+    /// <https://dom.spec.whatwg.org/#dom-node-getrootnode>
+    ///
+    /// > The getRootNode(options) method steps are to return
+    /// > this’s shadow-including root if options["composed"] is true;
+    /// > otherwise this’s root.
+    ///
+    /// Since options["composed"] is by default false, this assumes that
+    /// no GetRootNodeOptions are passed from JS. Therefore, only use this
+    /// method internally when you know it does not need to be composed.
+    pub(crate) fn root_node_unrooted<'a>(&self, no_gc: &'a NoGC) -> UnrootedDom<'a, Node> {
+        if let Some(shadow_root) = self.containing_shadow_root_unrooted(no_gc) {
+            return UnrootedDom::upcast::<Node>(shadow_root);
+        }
+
+        if self.is_connected() {
+            UnrootedDom::upcast::<Node>(self.owner_document_unrooted(no_gc))
+        } else {
+            self.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
+                .last()
+                .unwrap()
+        }
+    }
 }
 
 impl NodeMethods<crate::DomTypeHolder> for Node {
@@ -4369,9 +4539,8 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         // DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC, and either
         // DOCUMENT_POSITION_PRECEDING or DOCUMENT_POSITION_FOLLOWING, with the constraint
         // that this is to be consistent, together.
-        let options = GetRootNodeOptions { composed: false };
-        let node1_root = node1.map(|node| node.GetRootNode(&options));
-        let node2_root = node2.map(|node| node.GetRootNode(&options));
+        let node1_root = node1.map(|node| node.root_node_unrooted(no_gc));
+        let node2_root = node2.map(|node| node.root_node_unrooted(no_gc));
         if node1_root.is_none() || node2_root.is_none() || node1_root != node2_root {
             // Auto-deref and compare the addresses of GC-owned `&Node`s,
             // more stable than addresses of SmallVec-owned `&Root<Dom<Node>>`

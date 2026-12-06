@@ -46,11 +46,13 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_storage_manager_api_enabled",
     "dom_webgl2_enabled",
     "dom_webgpu_enabled",
+    "layout_css_aspect_ratio_enabled",
     "layout_css_backdrop_filter_enabled",
     "layout_css_columns_enabled",
     "layout_css_container_queries_enabled",
     "layout_css_ellipse_corners_enabled",
     "layout_css_font_variations_enabled",
+    "layout_css_writing_mode_enabled",
 ];
 
 /// Web APIs required by mainstream daily-use sites. Servo still ships these
@@ -121,6 +123,8 @@ pub(crate) struct ServoShellPreferences {
     /// Where to load userscripts from, if any.
     /// and if the option isn't passed userscripts won't be loaded.
     pub userscripts_directory: Option<PathBuf>,
+    /// Where the browser keeps its own profile files, such as bookmarks.
+    pub config_directory: Option<PathBuf>,
     /// A set of [`UserStylesheets`] to load for content.
     pub user_stylesheets: Vec<Rc<UserStyleSheet>>,
     /// `None` to disable WebDriver or `Some` with a port number to start a server to listen to
@@ -172,6 +176,7 @@ impl Default for ServoShellPreferences {
             output_image_path: None,
             exit_after_stable_image: false,
             userscripts_directory: None,
+            config_directory: None,
             user_stylesheets: Default::default(),
             webdriver_port: Cell::new(None),
             #[cfg(target_env = "ohos")]
@@ -184,41 +189,49 @@ impl Default for ServoShellPreferences {
     }
 }
 
-#[cfg(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android"),
-    not(target_env = "ohos")
-))]
-pub fn default_config_dir() -> Option<PathBuf> {
-    let mut config_dir = ::dirs::config_dir().unwrap();
-    config_dir.push("smbcloud-browser");
-    Some(config_dir)
+/// Directory name under the platform's config, data and cache roots. The fork keeps its own
+/// name so a side-by-side upstream servoshell does not share profile state.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
+const SMB_APP_DIRECTORY: &str = "smbCloud Browser";
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "ios",
+    target_os = "android",
+    target_env = "ohos"
+)))]
+const SMB_APP_DIRECTORY: &str = "smbcloud-browser";
+
+#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
+pub fn default_config_directory() -> Option<PathBuf> {
+    Some(::dirs::config_dir()?.join(SMB_APP_DIRECTORY))
 }
 
-/// Overrides the default preference dir
-#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-pub(crate) static DEFAULT_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
-#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-pub fn default_config_dir() -> Option<PathBuf> {
-    DEFAULT_CONFIG_DIR.get().cloned()
+#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
+pub fn default_storage_directory() -> Option<PathBuf> {
+    Some(::dirs::data_local_dir()?.join(SMB_APP_DIRECTORY))
 }
 
-#[cfg(target_os = "macos")]
-pub fn default_config_dir() -> Option<PathBuf> {
-    // FIXME: use `config_dir()` ($HOME/Library/Preferences)
-    // instead of `data_dir()` ($HOME/Library/Application Support) ?
-    let mut config_dir = ::dirs::data_dir().unwrap();
-    config_dir.push("smbCloud Browser");
-    Some(config_dir)
+#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
+pub fn default_cache_directory() -> Option<PathBuf> {
+    Some(::dirs::cache_dir()?.join(SMB_APP_DIRECTORY))
 }
 
-#[cfg(target_os = "windows")]
-pub fn default_config_dir() -> Option<PathBuf> {
-    let mut config_dir = ::dirs::config_dir().unwrap();
-    config_dir.push("smbCloud Browser");
-    Some(config_dir)
+/// The default application files directory for Android and OHOS, which use the same directory for
+/// configuration, cache, and storage.
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub(crate) static APPLICATION_FILES_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub fn default_config_directory() -> Option<PathBuf> {
+    APPLICATION_FILES_DIRECTORY.get().cloned()
+}
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub fn default_storage_directory() -> Option<PathBuf> {
+    APPLICATION_FILES_DIRECTORY.get().cloned()
+}
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub fn default_cache_directory() -> Option<PathBuf> {
+    APPLICATION_FILES_DIRECTORY.get().cloned()
 }
 
 /// Get a Servo [`Preferences`] to use when initializing Servo by first reading the user
@@ -249,6 +262,8 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
     for pref_file_path in prefs_files.iter() {
         apply_preferences(&mut preferences, read_prefs_file(pref_file_path))
     }
+
+    preferences.embedder_name = "servoshell".into();
 
     preferences
 }
@@ -418,6 +433,10 @@ fn webdriver_port() -> impl Parser<Option<u16>> {
 
 fn map_debug_options(arg: String) -> Vec<String> {
     arg.split(',').map(|s| s.to_owned()).collect()
+}
+
+fn unminification_output_directory() -> Option<PathBuf> {
+    Some(std::env::current_dir().ok()?.join("unminified"))
 }
 
 #[derive(Bpaf, Clone, Debug)]
@@ -726,23 +745,29 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         return ArgumentParsingResult::ContentProcess(content_process);
     }
 
-    let config_dir = cmd_args
+    let config_directory = cmd_args
         .config_dir
         .clone()
-        .or_else(default_config_dir)
+        .or_else(default_config_directory)
         .inspect(|config_dir| {
             if !config_dir.exists() {
                 fs::create_dir_all(config_dir).expect("Could not create config_dir");
             }
         });
+    let mut preferences = get_preferences(&cmd_args.prefs_file, &config_directory);
+
     let temporary_storage = cmd_args.temporary_storage;
+    let (storage_directory, cache_directory) = if !temporary_storage {
+        (default_storage_directory(), default_cache_directory())
+    } else {
+        (None, None)
+    };
+
     if let Some(ref time_profiler_trace_path) = cmd_args.profiler_trace_path {
         let mut path = PathBuf::from(time_profiler_trace_path);
         path.pop();
         fs::create_dir_all(&path).expect("Error in creating profiler trace path");
     }
-
-    let mut preferences = get_preferences(&cmd_args.prefs_file, &config_dir);
 
     update_preferences_from_command_line_arguments(&mut preferences, &cmd_args);
 
@@ -780,6 +805,7 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         output_image_path: cmd_args.output.map(|p| p.to_string_lossy().into_owned()),
         exit_after_stable_image: cmd_args.exit,
         userscripts_directory: cmd_args.userscripts,
+        config_directory,
         user_stylesheets: smb_compatibility_stylesheets()
             .into_iter()
             .chain(cmd_args.user_stylesheet)
@@ -816,8 +842,8 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         sandbox: cmd_args.sandbox,
         random_pipeline_closure_probability: cmd_args.random_pipeline_closure_probability,
         random_pipeline_closure_seed: cmd_args.random_pipeline_closure_seed,
-        config_dir,
-        temporary_storage,
+        storage_directory,
+        cache_directory,
         shaders_path: cmd_args.shaders,
         certificate_path: cmd_args
             .certificate_path
@@ -825,10 +851,11 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         host_file: cmd_args.host_file,
         ignore_certificate_errors: cmd_args.ignore_certificate_errors,
         unminify_js: cmd_args.unminify_js,
-        local_script_source: cmd_args
+        unminify_css: cmd_args.unminify_css,
+        unminification_output_directory: unminification_output_directory(),
+        local_script_source_override: cmd_args
             .local_script_source
             .map(|p| p.to_string_lossy().into_owned()),
-        unminify_css: cmd_args.unminify_css,
         force_ipc: cmd_args.force_ipc,
     };
 

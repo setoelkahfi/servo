@@ -26,7 +26,7 @@ use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
     Button, Color32, FontDefinitions, Id, Key, Label, LayerId, Modifiers, Order, PaintCallback,
-    Panel, Pos2, Rect as EguiRect, Vec2, WidgetInfo, WidgetType, pos2,
+    Panel, Pos2, Rect as EguiRect, Role, Vec2, WidgetInfo, pos2,
 };
 #[cfg(any(
     target_os = "windows",
@@ -46,8 +46,8 @@ use euclid::{Length, Point2D, Rect, Scale, Size2D};
 ))]
 use log::info;
 use servo::{
-    DeviceIndependentPixel, DevicePixel, Image, LoadStatus, OffscreenRenderingContext, PixelFormat,
-    RenderingContext, WebView, WebViewId,
+    DeviceIndependentPixel, DevicePixel, EmbedderControlId, Image, LoadStatus,
+    OffscreenRenderingContext, PixelFormat, RenderingContext, TooltipControl, WebView, WebViewId,
 };
 use url::Url;
 use winit::event::WindowEvent;
@@ -55,7 +55,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
 use crate::desktop::event_loop::AppEvent;
-use crate::desktop::headed_window;
+use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
 use crate::desktop::webview_widget::WebViewWidget;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
 use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
@@ -63,6 +63,12 @@ use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
 /// How long the chrome keeps calling a load a load after the engine last said anything about
 /// it. See [`Gui::is_loading`].
 const LOAD_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+pub struct ActiveTooltip {
+    id: EmbedderControlId,
+    webview_id: WebViewId,
+    text: String,
+    shown_at: Instant,
+}
 
 /// The user interface of a headed servoshell. Currently this is implemented via
 /// egui.
@@ -85,6 +91,8 @@ pub struct Gui {
 
     /// The text to display in the status bar on the bottom of the window.
     status_text: Option<String>,
+
+    pub tooltip: Option<ActiveTooltip>,
 
     /// Whether or not the current `WebView` can navigate backward.
     can_go_back: bool,
@@ -375,6 +383,7 @@ impl Gui {
             load_status: LoadStatus::Complete,
             load_status_changed_at: Instant::now(),
             status_text: None,
+            tooltip: None,
             can_go_back: false,
             can_go_forward: false,
             favicon_textures: Default::default(),
@@ -522,7 +531,7 @@ impl Gui {
                 .content_ui
                 .add(egui::Button::new("X").fill(egui::Color32::TRANSPARENT));
             close_button.widget_info(|| {
-                let mut info = WidgetInfo::new(WidgetType::Button);
+                let mut info = WidgetInfo::new(Role::Button);
                 info.label = Some("Close".into());
                 info
             });
@@ -587,7 +596,7 @@ impl Gui {
                 let frame = egui::Frame::default()
                     .fill(ctx.style().visuals.window_fill)
                     .inner_margin(4.0);
-                Panel::top("toolbar").frame(frame).show_inside(ctx, |ui| {
+                Panel::top("toolbar").frame(frame).show(ctx, |ui| {
                     ui.allocate_ui_with_layout(
                         ui.available_size(),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -620,7 +629,7 @@ impl Gui {
                             let back_button =
                                 ui.add_enabled(self.can_go_back, Gui::toolbar_button("⏴"));
                             back_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Back".into());
                                 info
                             });
@@ -632,7 +641,7 @@ impl Gui {
                             let forward_button =
                                 ui.add_enabled(self.can_go_forward, Gui::toolbar_button("⏵"));
                             forward_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Forward".into());
                                 info
                             });
@@ -643,7 +652,7 @@ impl Gui {
 
                             let home_button = ui.add(Gui::toolbar_button("⌂"));
                             home_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some("Home".into());
                                 info
                             });
@@ -656,7 +665,7 @@ impl Gui {
                             {
                                 let chat_button = ui.add(Gui::toolbar_button("✦"));
                                 chat_button.widget_info(|| {
-                                    let mut info = WidgetInfo::new(WidgetType::Button);
+                                    let mut info = WidgetInfo::new(Role::Button);
                                     info.label = Some("Chat".into());
                                     info
                                 });
@@ -684,7 +693,7 @@ impl Gui {
                             };
                             let reload_button = ui.add(Gui::toolbar_button(reload_glyph));
                             reload_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some(reload_label.into());
                                 info
                             });
@@ -707,7 +716,7 @@ impl Gui {
                                 Gui::toolbar_button(if is_bookmarked { "★" } else { "☆" }),
                             );
                             bookmark_button.widget_info(|| {
-                                let mut info = WidgetInfo::new(WidgetType::Button);
+                                let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some(if is_bookmarked {
                                     "Remove bookmark".into()
                                 } else {
@@ -754,7 +763,7 @@ impl Gui {
                                         .toggle_value(&mut experimental_preferences_enabled, "⚙")
                                         .on_hover_text("Experimental web features");
                                     prefs_toggle.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("Experimental web features".into());
                                         info.selected = Some(experimental_preferences_enabled);
                                         info
@@ -769,7 +778,7 @@ impl Gui {
                                         );
                                     }
 
-                                    let location_id = egui::Id::new("location_input");
+                                    let location_id = egui::Id::unique("location_input");
                                     let location_field = ui.add_sized(
                                         ui.available_size(),
                                         egui::TextEdit::singleline(location)
@@ -819,7 +828,7 @@ impl Gui {
                 });
 
                 // A simple Tab header strip
-                let outer = Panel::top("tabs").show_inside(ctx, |ui| {
+                let outer = Panel::top("tabs").show(ctx, |ui| {
                     // Add scroll for overflowing tabs
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -838,7 +847,7 @@ impl Gui {
 
                                     let new_tab_button = ui.add(Gui::toolbar_button("+"));
                                     new_tab_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("New tab".into());
                                         info
                                     });
@@ -851,7 +860,7 @@ impl Gui {
 
                                     let new_window_button = ui.add(Gui::toolbar_button("⊞"));
                                     new_window_button.widget_info(|| {
-                                        let mut info = WidgetInfo::new(WidgetType::Button);
+                                        let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some("New window".into());
                                         info
                                     });
@@ -938,7 +947,7 @@ impl Gui {
                 !window
                     .webview_collection()
                     .values()
-                    .any(|webview| egui::Id::new(webview.id()) == focused_widget)
+                    .any(|webview| egui::Id::unique(webview.id()) == focused_widget)
             }) {
                 self.webview_widget_focused = false;
             }
@@ -989,11 +998,24 @@ impl Gui {
             if let Some(status_text) = &self.status_text {
                 egui::Tooltip::always_open(
                     ctx.clone(),
-                    LayerId::new(Order::Tooltip, Id::new("tooltip")),
-                    "tooltip layer".into(),
+                    LayerId::new(Order::Tooltip, Id::unique("tooltip")),
+                    Id::unique("tooltip layer"),
                     webview_rect.right_bottom(),
                 )
                 .show(|ui| ui.add(Label::new(status_text.clone()).extend()));
+            }
+
+            if let Some(tooltip) = &self.tooltip &&
+                tooltip.shown_at.elapsed() >= TOOLTIP_DELAY
+            {
+                egui::Tooltip::always_open(
+                    ctx.clone(),
+                    LayerId::new(Order::Tooltip, Id::unique("embedder_tooltip")),
+                    Id::unique("embedder tooltip layer"),
+                    webview_rect.right_bottom(),
+                )
+                .at_pointer()
+                .show(|ui| ui.add(Label::new(tooltip.text.clone()).extend()));
             }
 
             window.repaint_webviews();
@@ -1111,6 +1133,52 @@ impl Gui {
             .and_then(|webview| webview.status_text());
         let old_status = std::mem::replace(&mut self.status_text, state_status);
         old_status != self.status_text
+    }
+
+    pub(crate) fn show_tooltip(&mut self, webview_id: WebViewId, control: &TooltipControl) {
+        self.tooltip = Some(ActiveTooltip {
+            id: control.id,
+            webview_id,
+            text: control.text.clone(),
+            shown_at: Instant::now(),
+        });
+    }
+
+    /// Clears the tooltip only if it is still the one identified by `id`, so a late hide
+    /// for an old tooltip doesn't remove a newer one.
+    pub(crate) fn hide_tooltip(&mut self, id: EmbedderControlId) -> bool {
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.id == id)
+        {
+            self.tooltip = None;
+            return true;
+        }
+        false
+    }
+
+    /// restart the delay if a tooltip is waiting to be shown. Return true if this did.
+    pub(crate) fn restart_pending_tooltip_delay(&mut self) -> bool {
+        match self.tooltip {
+            Some(ref mut tooltip) if tooltip.shown_at.elapsed() != Duration::from_millis(0) => {
+                tooltip.shown_at = Instant::now();
+                true
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn dismiss_tooltips_for_webview(&mut self, webview_id: WebViewId) -> bool {
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.webview_id == webview_id)
+        {
+            self.tooltip = None;
+            return true;
+        }
+        false
     }
 
     fn update_can_go_back_and_forward(&mut self, window: &ServoShellWindow) -> bool {

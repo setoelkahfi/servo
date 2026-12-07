@@ -298,14 +298,22 @@ impl Drop for Gui {
     }
 }
 
+/// Height of the loading strip below the tabs. The space is reserved even when nothing is
+/// loading, so that the page does not move when a load starts or ends.
+const LOADING_BAR_HEIGHT: f32 = 3.0;
+
 impl Gui {
     /// Draws an indeterminate, animated loading bar in `color`. It has no real percentage to
     /// report (Servo does not surface byte progress here), so it sweeps a segment across the
     /// strip to signal that work is ongoing, then requests a repaint to keep animating.
-    fn show_loading_progress_bar(ui: &mut egui::Ui, color: Color32) {
-        let bar_height = 3.0;
+    /// When `loading` is false it only takes up its space.
+    fn show_loading_progress_bar(ui: &mut egui::Ui, color: Color32, loading: bool) {
         let width = ui.available_width().max(1.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, bar_height), egui::Sense::hover());
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(width, LOADING_BAR_HEIGHT), egui::Sense::hover());
+        if !loading {
+            return;
+        }
         let painter = ui.painter();
 
         // Faint track behind the moving segment, in the same hue so that the strip reads as one
@@ -828,7 +836,7 @@ impl Gui {
                 });
 
                 // A simple Tab header strip
-                let outer = Panel::top("tabs").show(ctx, |ui| {
+                Panel::top("tabs").show(ctx, |ui| {
                     // Add scroll for overflowing tabs
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -880,17 +888,20 @@ impl Gui {
 
                 // A thin colorful progress strip shown below the tab bar while the active
                 // WebView is still loading. It sits in its own top panel so that it spans the
-                // full window width and pushes the WebView down without overlapping the tabs.
-                let mut toolbar_bottom = outer.response.rect.max.y;
-                if is_loading {
-                    let progress_bar_color = settings.progress_bar_color();
-                    let progress = Panel::top("loading_progress").show_inside(ctx, |ui| {
-                        Self::show_loading_progress_bar(ui, progress_bar_color);
+                // full window width without overlapping the tabs. The panel is always there,
+                // at a fixed height: adding it only while loading resized the WebView and made
+                // the page jump.
+                let progress_bar_color = settings.progress_bar_color();
+                let progress = Panel::top("loading_progress")
+                    .exact_size(LOADING_BAR_HEIGHT)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::default().fill(ctx.style().visuals.panel_fill))
+                    .show(ctx, |ui| {
+                        Self::show_loading_progress_bar(ui, progress_bar_color, is_loading);
                     });
-                    toolbar_bottom = progress.response.rect.max.y;
-                }
 
-                *toolbar_height = Length::new(toolbar_bottom);
+                *toolbar_height = Length::new(progress.response.rect.max.y);
             } else {
                 *toolbar_height = Length::default();
             }

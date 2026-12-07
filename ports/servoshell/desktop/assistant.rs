@@ -12,9 +12,10 @@
 //! * Nothing is sent to the cloud until the user has agreed to it. The check
 //!   lives here, in [`Cloud::send`], so it holds whatever the panel shows.
 //!
-//! The cloud brain is smbCloud's own API. The browser signs in as a user of the
-//! smbCloud Browser Auth App and talks only to smbCloud; it never holds a key
-//! for the model provider behind it.
+//! The cloud brain is smbCloud's agent inference, shared by every smbCloud
+//! client app. The browser signs in with the user's own smbCloud account and
+//! talks only to smbCloud; each user's model key and daily limit stay on the
+//! server.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,16 +50,21 @@ pub(crate) fn choose_brain(preferred: Brain, device_ready: bool, cloud_ready: bo
 }
 
 const API_BASE: &str = "https://api.smbcloud.xyz";
-const CHAT_PATH: &str = "/v1/client/assistant/chat/completions";
-const SIGN_IN_PATH: &str = "/v1/client/users/sign_in";
+const CHAT_PATH: &str = "/v1/agent/chat/completions";
+const MODELS_PATH: &str = "/v1/agent/models";
+const SIGN_IN_PATH: &str = "/v1/users/sign_in";
+/// Used only when the model list can't be read.
+const FALLBACK_MODEL: &str = "onde-balanced";
+/// `error_code` of a platform account that has no password yet.
+const ERROR_PASSWORD_NOT_SET: u64 = 1003;
 const KEYCHAIN_SERVICE: &str = "xyz.smbcloud.Browser.assistant";
 const SETTINGS_FILE: &str = "assistant.json";
 
-/// The Auth App the browser signs in against. These identify the app, not a
-/// user, and are compiled in when the build has them. Without them sign-in is
+/// The platform client pair smbCloud sign-in requires. It identifies the app,
+/// not a user, and is compiled in when the build has it. Without it sign-in is
 /// switched off with a message rather than failing against the server.
-const AUTH_APP_ID: Option<&str> = option_env!("SMBCLOUD_BROWSER_AUTH_APP_ID");
-const AUTH_APP_SECRET: Option<&str> = option_env!("SMBCLOUD_BROWSER_AUTH_APP_SECRET");
+const CLIENT_ID: Option<&str> = option_env!("SMBCLOUD_BROWSER_CLIENT_ID");
+const CLIENT_SECRET: Option<&str> = option_env!("SMBCLOUD_BROWSER_CLIENT_SECRET");
 
 /// The last turns sent with a cloud request. A small chat does not need more.
 const MAX_HISTORY: usize = 20;
@@ -203,13 +209,36 @@ pub(crate) fn request_messages(history: &[Turn], message: &str) -> Vec<serde_jso
     messages
 }
 
-/// What to tell the user for a failed cloud call.
-pub(crate) fn error_for_status(status: u16) -> &'static str {
-    match status {
-        401 | 403 => "Your smbCloud sign-in has expired. Sign in again.",
-        429 => "The cloud assistant is busy or the daily limit is reached. Try again later.",
+/// What to tell the user for a failed cloud call. The server's own messages
+/// speak to the `smb` CLI, so only its error code is used.
+pub(crate) fn error_for(status: u16, code: Option<&str>) -> &'static str {
+    match (status, code) {
+        (401, _) => "Your smbCloud sign-in has expired. Sign in again.",
+        (_, Some("agent_off" | "no_access")) => {
+            "The cloud assistant isn't available for this account yet."
+        },
+        (_, Some("daily_limit_reached")) => {
+            "Today's cloud limit is used up. It resets at 00:00 UTC."
+        },
+        (_, Some("request_refused")) => {
+            "The model refused this request. It may be too long."
+        },
+        (429 | 503, _) => "The cloud assistant is busy. Try again in a minute.",
         _ => "The cloud assistant couldn't answer. Try again.",
     }
+}
+
+/// `error.code` of an agent API error body.
+pub(crate) fn error_code(body: &serde_json::Value) -> Option<&str> {
+    body.pointer("/error/code").and_then(|code| code.as_str())
+}
+
+/// The first model the server offers this user.
+pub(crate) fn pick_model(body: &serde_json::Value) -> String {
+    body.pointer("/data/0/id")
+        .and_then(|id| id.as_str())
+        .unwrap_or(FALLBACK_MODEL)
+        .to_string()
 }
 
 // --- The cloud brain --------------------------------------------------------
@@ -226,6 +255,8 @@ pub(crate) struct Cloud {
     runtime: tokio::runtime::Runtime,
     stored: Mutex<Stored>,
     token: Arc<Mutex<Option<String>>>,
+    /// The model to ask for, read from the server on the first send.
+    model: Arc<Mutex<Option<String>>>,
     transcript: Arc<Mutex<Vec<Turn>>>,
     busy: Arc<AtomicBool>,
     /// A sign-in or chat failure not yet shown in the panel.
@@ -258,6 +289,7 @@ impl Cloud {
             email_draft: stored.email.clone().unwrap_or_default(),
             stored: Mutex::new(stored),
             token: Arc::new(Mutex::new(token)),
+            model: Arc::new(Mutex::new(None)),
             transcript,
             busy: Arc::new(AtomicBool::new(false)),
             notice: Arc::new(Mutex::new(None)),
@@ -298,9 +330,9 @@ impl Cloud {
         self.token.lock().unwrap().is_some()
     }
 
-    /// Whether this build knows which Auth App to sign in against.
+    /// Whether this build has the platform client pair sign-in needs.
     pub(crate) fn sign_in_available(&self) -> bool {
-        AUTH_APP_ID.is_some() && AUTH_APP_SECRET.is_some()
+        CLIENT_ID.is_some() && CLIENT_SECRET.is_some()
     }
 
     /// Usable for an answer: signed in and agreed. Used by [`choose_brain`].
@@ -322,7 +354,7 @@ impl Cloud {
     }
 
     pub(crate) fn sign_in(&mut self) {
-        let (Some(app_id), Some(app_secret)) = (AUTH_APP_ID, AUTH_APP_SECRET) else {
+        let (Some(client_id), Some(client_secret)) = (CLIENT_ID, CLIENT_SECRET) else {
             Self::set_notice(&self.notice, "This build is not set up for smbCloud sign-in.");
             return;
         };
@@ -336,7 +368,7 @@ impl Cloud {
         let signing_in = Arc::clone(&self.signing_in);
         self.stored.lock().unwrap().email = Some(email.clone());
         self.runtime.spawn(async move {
-            let result = request_sign_in(app_id, app_secret, &email, &password).await;
+            let result = request_sign_in(client_id, client_secret, &email, &password).await;
             match result {
                 Ok(bearer) => match token_store(&email, &bearer) {
                     Ok(()) => *token.lock().unwrap() = Some(bearer),
@@ -354,6 +386,7 @@ impl Cloud {
             token_delete(&email);
         }
         *self.token.lock().unwrap() = None;
+        *self.model.lock().unwrap() = None;
         info!("Signed out of smbCloud");
     }
 
@@ -410,17 +443,37 @@ impl Cloud {
         let transcript = Arc::clone(&self.transcript);
         let busy = Arc::clone(&self.busy);
         let token = Arc::clone(&self.token);
+        let model = Arc::clone(&self.model);
+        let email = self.email();
         busy.store(true, Ordering::SeqCst);
         self.runtime.spawn(async move {
-            let outcome = stream_chat(&bearer, messages, |delta| {
-                if let Some(last) = transcript.lock().unwrap().last_mut() {
-                    last.text.push_str(delta);
-                }
-            })
-            .await;
+            let cached = model.lock().unwrap().clone();
+            let chosen = match cached {
+                Some(chosen) => Ok(chosen),
+                None => fetch_model(&bearer).await,
+            };
+            let outcome = match chosen {
+                Ok(chosen) => {
+                    *model.lock().unwrap() = Some(chosen.clone());
+                    stream_chat(&bearer, &chosen, messages, |delta| {
+                        if let Some(last) = transcript.lock().unwrap().last_mut() {
+                            last.text.push_str(delta);
+                        }
+                    })
+                    .await
+                },
+                Err(failure) => Err(failure),
+            };
             if let Err(failure) = outcome {
                 if failure.status == Some(401) {
+                    if let Some(email) = email {
+                        token_delete(&email);
+                    }
                     *token.lock().unwrap() = None;
+                }
+                // The admin may have changed the model list: read it again.
+                if failure.status == Some(404) {
+                    *model.lock().unwrap() = None;
                 }
                 let mut transcript = transcript.lock().unwrap();
                 if let Some(last) = transcript.last_mut() {
@@ -449,14 +502,14 @@ fn http() -> Result<reqwest::Client, String> {
 }
 
 async fn request_sign_in(
-    app_id: &str,
-    app_secret: &str,
+    client_id: &str,
+    client_secret: &str,
     email: &str,
     password: &str,
 ) -> Result<String, String> {
     let response = http()?
         .post(format!("{}{SIGN_IN_PATH}", api_base()))
-        .query(&[("client_id", app_id), ("client_secret", app_secret)])
+        .query(&[("client_id", client_id), ("client_secret", client_secret)])
         .json(&serde_json::json!({ "user": { "email": email, "password": password } }))
         .timeout(Duration::from_secs(20))
         .send()
@@ -473,6 +526,9 @@ async fn request_sign_in(
             .ok_or_else(|| "smbCloud did not return a sign-in. Try again.".to_string());
     }
     let body: serde_json::Value = response.json().await.unwrap_or_default();
+    if body.get("error_code").and_then(|code| code.as_u64()) == Some(ERROR_PASSWORD_NOT_SET) {
+        return Err("Set a password on smbcloud.xyz first, then sign in here.".to_string());
+    }
     Err(body
         .get("message")
         .and_then(|message| message.as_str())
@@ -480,30 +536,54 @@ async fn request_sign_in(
         .unwrap_or_else(|| "Sign-in failed. Check your email and password.".to_string()))
 }
 
+fn unreachable() -> Failure {
+    Failure {
+        status: None,
+        text: "Couldn't reach smbCloud. Check your connection.".into(),
+    }
+}
+
+async fn failure_from(response: reqwest::Response) -> Failure {
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    Failure {
+        status: Some(status),
+        text: error_for(status, error_code(&body)).into(),
+    }
+}
+
+async fn fetch_model(bearer: &str) -> Result<String, Failure> {
+    let response = http()
+        .map_err(|text| Failure { status: None, text })?
+        .get(format!("{}{MODELS_PATH}", api_base()))
+        .bearer_auth(bearer)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|_| unreachable())?;
+    if !response.status().is_success() {
+        return Err(failure_from(response).await);
+    }
+    Ok(pick_model(&response.json().await.unwrap_or_default()))
+}
+
 async fn stream_chat(
     bearer: &str,
+    model: &str,
     messages: Vec<serde_json::Value>,
     mut on_delta: impl FnMut(&str),
 ) -> Result<(), Failure> {
-    let unreachable = || Failure {
-        status: None,
-        text: "Couldn't reach smbCloud. Check your connection.".into(),
-    };
     let mut response = http()
         .map_err(|text| Failure { status: None, text })?
         .post(format!("{}{CHAT_PATH}", api_base()))
         .bearer_auth(bearer)
-        .json(&serde_json::json!({ "messages": messages, "stream": true }))
+        .json(&serde_json::json!({ "model": model, "messages": messages, "stream": true }))
         .timeout(Duration::from_secs(90))
         .send()
         .await
         .map_err(|_| unreachable())?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(Failure {
-            status: Some(status.as_u16()),
-            text: error_for_status(status.as_u16()).into(),
-        });
+    if !response.status().is_success() {
+        return Err(failure_from(response).await);
     }
     let mut pending = String::new();
     let mut received = false;
@@ -598,9 +678,21 @@ mod tests {
     }
 
     #[test]
-    fn statuses_map_to_plain_messages() {
-        assert!(error_for_status(401).contains("sign in") || error_for_status(401).contains("Sign in"));
-        assert!(error_for_status(429).contains("busy"));
-        assert!(error_for_status(500).contains("couldn't"));
+    fn agent_errors_map_to_plain_messages() {
+        assert!(error_for(401, None).contains("Sign in again"));
+        assert!(error_for(403, Some("agent_off")).contains("isn't available"));
+        assert!(error_for(403, Some("no_access")).contains("isn't available"));
+        assert!(error_for(429, Some("daily_limit_reached")).contains("00:00 UTC"));
+        assert!(error_for(429, Some("model_busy")).contains("busy"));
+        assert!(error_for(500, None).contains("couldn't"));
+    }
+
+    #[test]
+    fn error_code_and_model_are_read_from_the_server() {
+        let error = serde_json::json!({ "error": { "code": "no_access" } });
+        assert_eq!(error_code(&error), Some("no_access"));
+        let models = serde_json::json!({ "data": [{ "id": "onde-fast" }] });
+        assert_eq!(pick_model(&models), "onde-fast");
+        assert_eq!(pick_model(&serde_json::json!({ "data": [] })), FALLBACK_MODEL);
     }
 }

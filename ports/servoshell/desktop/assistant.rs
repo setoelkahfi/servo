@@ -223,6 +223,11 @@ pub(crate) fn error_for(status: u16, code: Option<&str>) -> &'static str {
         (_, Some("request_refused")) => {
             "The model refused this request. It may be too long."
         },
+        // The model provider failed. Waiting a minute rarely helps.
+        (_, Some("temporarily_unavailable")) => {
+            "The cloud assistant can't reach its model right now. Try again later."
+        },
+        (_, Some("service_limit_reached")) => "Cloud is paused for now. Try again later.",
         // No error code: nothing at that address speaks the agent API.
         (404, None) => "Cloud isn't available yet. Try again later.",
         (429 | 503, _) => "The cloud assistant is busy. Try again in a minute.",
@@ -689,6 +694,10 @@ mod tests {
         assert!(error_for(500, None).contains("couldn't"));
         assert!(error_for(404, None).contains("available yet"));
         assert!(error_for(404, Some("model_not_available")).contains("couldn't"));
+        assert!(error_for(503, Some("temporarily_unavailable")).contains("can't reach"));
+        assert!(error_for(429, Some("service_limit_reached")).contains("paused"));
+        assert!(error_for(429, Some("too_many_requests")).contains("busy"));
+        assert!(error_for(503, None).contains("busy"));
     }
 
     #[test]

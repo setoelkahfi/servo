@@ -99,14 +99,17 @@ pub(crate) fn show(
             if ui.button("Clear").clicked() {
                 inference.clear();
             }
-            if ui.button("Models…").on_hover_text("Manage on-device models").clicked() {
+            if cloud.preferred() == Brain::Device &&
+                ui.button("Models…").on_hover_text("Manage on-device models").clicked()
+            {
                 settings.open(inference);
             }
         });
     });
 
-    // Which brain is preferred. The active one can differ while the preferred
-    // one is not ready, which the privacy line below says out loud.
+    // The tab is the preferred brain and decides which controls are drawn. The
+    // active one can differ while the preferred one is not ready, which the
+    // privacy line below says out loud.
     ui.horizontal(|ui| {
         let preferred = cloud.preferred();
         if ui.selectable_label(preferred == Brain::Device, "On this Mac").clicked() {
@@ -116,28 +119,29 @@ pub(crate) fn show(
             cloud.set_preferred(Brain::Cloud);
         }
     });
-    ui.label(
-        egui::RichText::new(match active {
-            Brain::Device => "Answering on this Mac. Nothing is sent to a server.",
-            Brain::Cloud => "Answering in the cloud through smbCloud. Your messages are sent.",
-        })
-        .small()
-        .weak(),
-    );
+    let tab = cloud.preferred();
+    let line = match (tab, active) {
+        (_, Brain::Cloud) => "Answering in the cloud through smbCloud. Your messages are sent.",
+        (Brain::Cloud, Brain::Device) if device_ready => {
+            "Cloud isn't ready, so this Mac is answering. Nothing is sent to a server."
+        },
+        (Brain::Cloud, Brain::Device) => "Nothing is sent to a server yet.",
+        (Brain::Device, Brain::Device) => "Answering on this Mac. Nothing is sent to a server.",
+    };
+    ui.label(egui::RichText::new(line).small().weak());
     ui.separator();
 
-    if cloud.preferred() == Brain::Cloud || active == Brain::Cloud {
+    // Each tab shows only its own controls. A Device tab that falls back to the
+    // cloud also needs the cloud's sign-in and consent in view.
+    if tab == Brain::Cloud || active == Brain::Cloud {
         cloud_section(ui, cloud);
         ui.separator();
     }
-
-    let ready = match active {
-        Brain::Cloud => true,
-        Brain::Device => device_section(ui, inference),
-    };
-    if active == Brain::Device {
+    if tab == Brain::Device {
+        device_section(ui, inference);
         ui.separator();
     }
+    let ready = active == Brain::Cloud || device_ready;
 
     // Transcript. Reserve room for the input rows so a long conversation does
     // not push them off the bottom of the panel.
@@ -179,8 +183,8 @@ pub(crate) fn show(
         let busy = inference.is_generating() || cloud.is_busy() || cloud.pending_page.is_some();
         let can_send = ready && !busy;
         let hint = match (active, ready) {
+            (Brain::Device, false) if tab == Brain::Cloud => "Sign in and agree to use Cloud",
             (Brain::Device, false) => "Load a model, or use Cloud",
-            (Brain::Cloud, _) if !cloud.is_ready() => "Sign in and agree to use Cloud",
             _ => "Ask something",
         };
         ui.horizontal(|ui| {
@@ -274,9 +278,8 @@ fn cloud_section(ui: &mut egui::Ui, cloud: &mut Cloud) {
     }
 }
 
-/// The on-device model's status and its load button. Returns whether it can
-/// answer now.
-fn device_section(ui: &mut egui::Ui, inference: &mut Inference) -> bool {
+/// The on-device model's status and its load button.
+fn device_section(ui: &mut egui::Ui, inference: &mut Inference) {
     let status = inference.status();
     match &*status {
         Status::Idle => {
@@ -293,22 +296,18 @@ fn device_section(ui: &mut egui::Ui, inference: &mut Inference) -> bool {
                 .small()
                 .weak(),
             );
-            false
         },
         Status::Downloading { fraction, detail } => {
             ui.add(egui::ProgressBar::new(*fraction).text(detail.clone()));
-            false
         },
         Status::Loading { model } => {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(format!("Loading {model}…"));
             });
-            false
         },
         Status::Ready { model } => {
             ui.label(egui::RichText::new(model.clone()).small().weak());
-            true
         },
         Status::Failed(error) => {
             ui.colored_label(ui.visuals().error_fg_color, error.clone());
@@ -316,7 +315,6 @@ fn device_section(ui: &mut egui::Ui, inference: &mut Inference) -> bool {
             if ui.button("Try again").clicked() {
                 inference.ensure_model();
             }
-            false
         },
     }
 }
